@@ -1,0 +1,8 @@
+bin/
+build/
+hdxp/target/
+.env
+.env.*
+*.key
+*.pem
+auth.json

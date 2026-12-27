@@ -1,0 +1,13 @@
+Windows Registry Editor Version 5.00
+
+; Makes FXP open folders and drives when Windows asks to open one (double-click on a folder shortcut, "show in folder" links).
+; Current user only. Undo with FXP-as-folder-handler-OFF.reg.
+; Before using it, change both paths below to where your FXP.exe is. Write every backslash twice.
+
+[HKEY_CURRENT_USER\Software\Classes\Directory\shell\open\command]
+@="\"C:\\Program Files\\FXP\\FXP.exe\" \"%1\""
+"DelegateExecute"=""
+
+[HKEY_CURRENT_USER\Software\Classes\Drive\shell\open\command]
+@="\"C:\\Program Files\\FXP\\FXP.exe\" \"%1\""
+"DelegateExecute"=""
