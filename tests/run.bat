@@ -32,7 +32,7 @@ cl.exe /nologo /EHsc /std:c++20 /utf-8 /W3 tests\aigen_test.cpp /Fo:build\ /Fe:b
 build\aigen_test.exe || exit /b 1
 cl.exe /nologo /EHsc /std:c++20 /utf-8 /W3 tests\ico_test.cpp /Fo:build\ /Fe:build\ico_test.exe || exit /b 1
 build\ico_test.exe %1 || exit /b 1
-for %%t in (tab_strip type_filter typeahead compare batchrename linkedbrowse collections newfolder_rename right_drag async_delete fastcopy folderwatch zipview) do (
+for %%t in (tab_strip type_filter typeahead compare batchrename linkedbrowse collections newfolder_rename right_drag async_delete fastcopy folderwatch zipview address feedback findit) do (
     cl.exe /nologo /EHsc /std:c++20 /utf-8 /W3 tests\%%t_test.cpp /Fo:build\ /Fe:build\%%t_test.exe /link /SUBSYSTEM:CONSOLE || exit /b 1
     build\%%t_test.exe || exit /b 1
 )

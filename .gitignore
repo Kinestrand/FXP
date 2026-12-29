@@ -1,6 +1,7 @@
 bin/
 build/
 hdxp/target/
+findit/target/
 .env
 .env.*
 *.key

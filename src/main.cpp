@@ -33,6 +33,7 @@
 #include <memory>
 #include <mutex>
 #include <semaphore>
+#include <condition_variable>
 #include "collections.h"
 #include "foldericons.h"
 #include "aigen.h"
@@ -41,6 +42,9 @@
 #include "fastcopy.h"
 #include "folderwatch.h"
 #include "zipview.h"
+#include "address.h"
+#include "feedback.h"
+#include "findit.h"
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Storage.h>
@@ -191,8 +195,9 @@ struct PvData { int kind = 0; int pages = 0; int w = 0, h = 0; vector<uint8_t> p
 struct PvMsg { int gen; wstring path; PvData d; };
 
 enum { H_CPCREATE = 100, H_CPOPEN, H_CPRENAME, H_CPSTYLE, H_CPSAVE, H_CPBACK, H_CPAI, H_CPGPT };
+enum { H_FINDIT_BG = 200, H_FINDIT_INPUT, H_FINDIT_CLEAR, H_FINDIT_SCOPE, H_FINDIT_TYPE, H_FINDIT_COL, H_FINDIT_ROW, H_FINDIT_REINDEX, H_FINDIT_CLOSE, H_FINDIT_MODE, H_FINDIT_DUP_SCAN, H_FINDIT_DUP_ROW, H_FINDIT_DUP_CHECK, H_FINDIT_DUP_KEEP, H_FINDIT_DUP_RECYCLE, H_FINDIT_DUP_LINK, H_FINDIT_VIEW, H_FINDIT_VIEW_ITEM, H_FINDIT_ITEM, H_FINDIT_ITEM_CHECK, H_FINDIT_DUP_FILTER, H_FINDIT_DUP_FILTER_CANCEL };
 enum { H_PANEL, H_ROW, H_SCROLL, H_HEADER, H_TAB, H_CLOSE, H_NEWTAB, H_TABLIST, H_NAV, H_CRUMB, H_CRUMBBG,
-       H_SIDE, H_SECTION, H_SIDEFILTER, H_FOOTFILTER, H_PREFS, H_VIEW, H_TYPEFILT, H_CLEARFILT, H_SPLIT,
+       H_SIDE, H_SECTION, H_SIDEFILTER, H_FOOTFILTER, H_PREFS, H_FEEDBACK, H_VIEW, H_TYPEFILT, H_CLEARFILT, H_SPLIT,
        P_PVDOCK, P_TYPESORT, P_THEME, P_FONT, P_DENS, P_HIDDEN, P_COUNTSLOW, P_FONTBOX, P_FONTPICK, P_FONTBG, P_CCOLOR, P_STARTMODE, P_STARTSET, P_HANDLER, P_SAVE, H_PREVIEW, H_CPBG, H_CPSET, H_CPICON, H_CPADD, H_CPRESET, H_COLSZ };
 struct Hit { RF r; int kind, a, b; wstring s; };
 
@@ -858,13 +863,13 @@ static void ToggleLinkedBrowsing() {
 static void UnlinkClosedTab(int pi, int id) {
     if (id == g_link.ids[pi]) { g_link = {}; ++g_linkRequest[0]; ++g_linkRequest[1]; }
 }
-static void OpenFolderInPane(int pi, const wstring& path, BrowseMove move) {
+static void OpenFolderInPane(int pi, const wstring& path, BrowseMove move, const wstring& keep = L"") {
     Tab& t = T(pi);
     fxp::linked::History(move, t.path, path, t.back, t.fwd);
     t.collection = false;
     t.path = path; t.filter.clear(); t.types.clear(); t.invertTypes = false; t.top = 0; t.msel.clear(); t.nosel = false;
     P[pi].mode = 0;
-    Load(t, L"", true);
+    Load(t, keep, true);
 }
 struct BrowseRequest {
     uint64_t serial;
@@ -874,6 +879,7 @@ struct BrowseRequest {
     bool outside;
     std::shared_ptr<std::atomic<bool>> sourceToken, companionToken;
     bool sourceOk = false, companionOk = false;
+    wstring keep;
 };
 static void CheckBrowseRequest(BrowseRequest& r) {
     r.sourceOk = r.source == PC || (r.outside && fxp::linked::FullFolder(r.source).empty()) || fxp::linked::CanRead(r.source);
@@ -885,7 +891,7 @@ static wstring FinishBrowse(const BrowseRequest& r) {
     const bool follow = !r.companion.empty() && LinkedBrowsingEnabled() && T(1 - r.pi).sq.empty();
     if (r.sourceOk) {
         if (r.outside) g_link = {};
-        OpenFolderInPane(r.pi, r.source, r.move);
+        OpenFolderInPane(r.pi, r.source, r.move, r.keep);
         if (follow && r.companionOk && !fxp::linked::Same(T(1 - r.pi).path, r.companion))
             OpenFolderInPane(1 - r.pi, r.companion, r.move);
     }
@@ -897,9 +903,18 @@ static void ShowBrowseResult(const BrowseRequest& r) {
     const wstring failed = FinishBrowse(r);
     if (!failed.empty()) MessageBoxW(g_hwnd, (L"Could not open " + failed).c_str(), L"Browse folders", MB_OK | MB_ICONINFORMATION);
 }
-static void Go(int pi, wstring path, BrowseMove move = BrowseMove::Open) {
+static void Go(int pi, wstring path, BrowseMove move = BrowseMove::Open, const wstring& keep = L"") {
     path = Norm(path);
     if (path.empty()) return;
+    if (path != PC && !IsSlow(path) && !IsDir(path) && !fxp::zip::IsFolder(path)) {
+        auto resolved = fxp::address::Resolve(path);
+        if (resolved.kind == fxp::address::Kind::ThisPC || resolved.kind == fxp::address::Kind::Folder) {
+            path = Norm(resolved.path);
+        } else if (resolved.kind == fxp::address::Kind::File) {
+            path = Norm(resolved.path);
+            if (keep.empty()) return Go(pi, path, move, resolved.selectName);
+        }
+    }
     Tab& t = T(pi);
     ++g_linkRequest[pi];
     if (LinkedBrowsingEnabled()) ++g_linkRequest[1 - pi];
@@ -908,10 +923,10 @@ static void Go(int pi, wstring path, BrowseMove move = BrowseMove::Open) {
     bool outside = member && target.empty();
     if (!LinkedBrowsingEnabled() || !T(1 - pi).sq.empty()) target.clear();
     if (target.empty() && !outside && !t.collection) {
-        if (path == PC || IsSlow(path) || IsDir(path) || fxp::zip::IsFolder(path)) OpenFolderInPane(pi, path, move);
+        if (path == PC || IsSlow(path) || IsDir(path) || fxp::zip::IsFolder(path)) OpenFolderInPane(pi, path, move, keep);
         return;
     }
-    BrowseRequest request{g_linkRequest[pi], pi, t.id, move, path, target, outside, t.cancel, T(1 - pi).cancel};
+    BrowseRequest request{g_linkRequest[pi], pi, t.id, move, path, target, outside, t.cancel, T(1 - pi).cancel, false, false, keep};
     if (IsSlow(path) || (!target.empty() && IsSlow(target))) {
         HWND hwnd = g_hwnd;
         std::thread([hwnd, request]() mutable {
@@ -922,6 +937,38 @@ static void Go(int pi, wstring path, BrowseMove move = BrowseMove::Open) {
     } else {
         CheckBrowseRequest(request);
         ShowBrowseResult(request);
+    }
+}
+static void StartAddressEdit(int pi) {
+    Panel& pn = P[pi];
+    Tab& t = T(pi);
+    pn.mode = 1;
+    pn.edit = t.collection ? L"" : (t.path == PC ? L"This PC" : t.path);
+    pn.sel = true;
+}
+static void NavigateAddress(int pi, const wstring& rawInput, bool interactive) {
+    Tab& t = T(pi);
+    wstring base = (t.collection || t.path == PC) ? L"" : t.path;
+    auto res = fxp::address::Resolve(rawInput, base);
+    switch (res.kind) {
+        case fxp::address::Kind::ThisPC:
+        case fxp::address::Kind::Folder:
+            Go(pi, res.path);
+            return;
+        case fxp::address::Kind::File:
+            Go(pi, res.path, BrowseMove::Open, res.selectName);
+            return;
+        case fxp::address::Kind::ShellVirtual:
+            if (!fxp::address::OpenShellVirtual(g_hwnd, res.path) && interactive) {
+                MessageBoxW(g_hwnd, (L"FXP cannot open \"" + rawInput + L"\".").c_str(), L"Address", MB_OK | MB_ICONWARNING);
+            }
+            return;
+        case fxp::address::Kind::Invalid:
+        default:
+            if (interactive && !fxp::address::Trim(rawInput).empty()) {
+                MessageBoxW(g_hwnd, (L"FXP cannot find \"" + rawInput + L"\".\n\nCheck the path and try again.").c_str(), L"Address", MB_OK | MB_ICONWARNING);
+            }
+            return;
     }
 }
 static void NewTab(int pi, const wstring& path) {
@@ -1504,6 +1551,15 @@ static void ScanSearch(const wstring& base, const wstring& q, vector<wstring>& o
         FindClose(h);
     }
 }
+static fxp::findit::FindItClient g_findit;
+static bool FindItSearch(const wstring& base, const wstring& q, vector<wstring>& out, const std::atomic<bool>& stop) {
+    if (!g_findit.IsReady() || !fxp::findit::IsLocalFixedPath(base)) return false;
+    fxp::findit::FindItResults res;
+    if (!g_findit.QuerySync(q, base, SEARCH_MAX + 1, res, stop, 8000)) return false;
+    out.reserve(res.hits.size());
+    for (auto& hit : res.hits) out.push_back(std::move(hit.path));
+    return true;
+}
 static void StartSearch(int pi, const wstring& q) {
     if (T(pi).collection) return;
     Tab& t = T(pi);
@@ -1515,7 +1571,7 @@ static void StartSearch(int pi, const wstring& q) {
     std::thread([hw, id, base, q, hid, sub, tok] {
         vector<wstring> r;
         bool net = base.rfind(L"\\\\", 0) == 0 || (base.size() >= 2 && base[1] == L':' && GetDriveTypeW((base.substr(0, 2) + L"\\").c_str()) == DRIVE_REMOTE);
-        if (!sub || net || !EverythingSearch(base, q, r, *tok)) { r.clear(); if (!tok->load()) ScanSearch(base, q, r, *tok, sub); }  // one folder is a single listing; Everything's -path always goes into subfolders
+        if (!sub || net || (!FindItSearch(base, q, r, *tok) && !EverythingSearch(base, q, r, *tok))) { r.clear(); if (!tok->load()) ScanSearch(base, q, r, *tok, sub); }  // one folder is a single listing; Everything's -path always goes into subfolders
         if (tok->load()) return;
         auto* m = new SearchMsg{id, base, q, {}, r.size() > SEARCH_MAX, tok};
         size_t skip = base.size() + (base.back() == L'\\' ? 0 : 1);
@@ -2795,8 +2851,8 @@ static void DrawPanel(int pi, float x, float w, float H) {
 static void DrawSidebar(float H) {
     Fill(R(0, 0, SBW, H), C_SIDE);
     // the list scrolls under the filter box (top) and Preferences bar (bottom), which are drawn over it afterwards
-    g_sideScroll = std::clamp(g_sideScroll, 0.f, std::max(0.f, g_sideContent - (H - 38)));
-    auto shown = [&](float yy) { return yy >= 42 && yy < H - 48; };  // hit areas only where visible
+    g_sideScroll = std::clamp(g_sideScroll, 0.f, std::max(0.f, g_sideContent - (H - 72)));
+    auto shown = [&](float yy) { return yy >= 42 && yy < H - 82; };  // hit areas only where visible
     const wchar_t* secName[] = {L"Quick Access", L"Bookmarks", L"Storage", L"User folders"};
     // the sidebar entry matching the active tab's folder gets a highlight and an accent bar
     auto norm = [](wstring s) { while (s.size() > 1 && (s.back() == L'\\' || s.back() == L'/')) s.pop_back(); return s; };
@@ -2850,8 +2906,16 @@ static void DrawSidebar(float H) {
     RF ft = R(18, 10, SBW - 36, 26);
     if (g_sideFocus) { Txt(g_sideFilter + L"|", ft, C_TEXT, fL); Stroke(fb, C_SELLINE, 5.f, 1.f); }
     else Txt(g_sideFilter.empty() ? L"Filter Quick Access..." : g_sideFilter, ft, g_sideFilter.empty() ? C_FILE : C_TEXT, fL);
-    Fill(R(0, H - 38, SBW, 38), C_SIDE);
-    Fill(R(0, H - 38, SBW, 1), C_LINE);
+    Fill(R(0, H - 72, SBW, 72), C_SIDE);
+    Fill(R(0, H - 72, SBW, 1), C_LINE);
+    // Clean vector speech-bubble icon for feedback row.
+    Stroke(R(18, H - 60, 14, 10), C_DIM, 2.f, 1.3f);
+    Brush(C_DIM);
+    g_rt->DrawLine(D2D1::Point2F(22, H - 50), D2D1::Point2F(20, H - 46), g_br, 1.3f);
+    g_rt->DrawLine(D2D1::Point2F(20, H - 46), D2D1::Point2F(26, H - 50), g_br, 1.3f);
+    Txt(L"Report bug / feature", R(40, H - 71, SBW - 52, 32), C_DIM, fL);
+    AddHit(R(0, H - 72, SBW, 34), H_FEEDBACK);
+    Fill(R(14, H - 38, SBW - 28, 1), C_LINE);
     Txt(L"⚙  Preferences", R(18, H - 36, SBW - 36, 34), C_DIM, fL);
     AddHit(R(0, H - 38, SBW, 38), H_PREFS);
 }
@@ -2864,6 +2928,8 @@ static bool EnsureRT(HWND h, ID2D1HwndRenderTarget*& rt, ID2D1SolidColorBrush*& 
     rt->CreateSolidColorBrush(D2D1::ColorF(0), &br);
     return true;
 }
+#include "findit_panel.h"
+
 static void Paint() {
     if (g_pv) SyncPreview();
     if (!EnsureRT(g_hwnd, g_rt, g_br)) return;
@@ -2890,8 +2956,9 @@ static void Paint() {
         g_br->SetColor(D2D1::ColorF(C_SELLINE, 0.18f)); g_rt->FillRectangle(b, g_br);
         Stroke(b, C_SELLINE, 0, 1.f);
     }
+    DrawFindItPanel(W, H);
     if (g_rt->EndDraw() == D2DERR_RECREATE_TARGET) {
-        DropPvBitmap(); DropIcoBitmaps(); DropShellBitmaps(); g_br->Release(); g_rt->Release(); g_br = nullptr; g_rt = nullptr;
+        DropPvBitmap(); DropIcoBitmaps(); DropShellBitmaps(); DropFindItThumbs(); g_br->Release(); g_rt->Release(); g_br = nullptr; g_rt = nullptr;
     }
 }
 
@@ -3867,14 +3934,164 @@ static void FocusScrolledPanel(int pi) {
     SyncPreview();
     InvalidateRect(g_hwnd, nullptr, FALSE);
 }
+enum { FB_BUG = 301, FB_FEATURE, FB_TITLE, FB_DESC, FB_CONTACT, FB_STATUS };
+struct FeedbackDialogState {
+    std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
+    HFONT font = nullptr;
+    bool sending = false;
+};
+static wstring GetDlgItemTextStr(HWND dialog, int id, int maxChars) {
+    vector<wchar_t> buf(maxChars + 1, L'\0');
+    GetDlgItemTextW(dialog, id, buf.data(), maxChars + 1);
+    return buf.data();
+}
+static void SetFeedbackControlsEnabled(HWND dialog, bool enabled) {
+    static constexpr int ids[] = {FB_BUG, FB_FEATURE, FB_TITLE, FB_DESC, FB_CONTACT, IDOK};
+    for (int id : ids) {
+        EnableWindow(GetDlgItem(dialog, id), enabled ? TRUE : FALSE);
+    }
+}
+static INT_PTR CALLBACK FeedbackDialogProc(HWND dialog, UINT msg, WPARAM w, LPARAM l) {
+    auto* st = reinterpret_cast<FeedbackDialogState*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    if (msg == WM_INITDIALOG) {
+        st = reinterpret_cast<FeedbackDialogState*>(l);
+        SetWindowLongPtrW(dialog, DWLP_USER, l);
+        SetWindowTextW(dialog, L"Report a bug or feature request");
+        ApplyChrome(dialog);
+        UINT dpi = GetDpiForWindow(dialog);
+        st->font = CreateFontW(-MulDiv(10, (int)dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                               DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT useFont = st->font ? st->font : (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        auto control = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id, RECT bounds) {
+            MapDialogRect(dialog, &bounds);
+            HWND child = CreateWindowExW(0, cls, text, WS_VISIBLE | WS_CHILD | WS_TABSTOP | style,
+                bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top,
+                dialog, (HMENU)(INT_PTR)id, GetModuleHandleW(nullptr), nullptr);
+            SendMessageW(child, WM_SETFONT, (WPARAM)useFont, FALSE);
+            return child;
+        };
+        control(L"Button", L"Bug report", BS_AUTORADIOBUTTON | WS_GROUP, FB_BUG, {10, 8, 92, 22});
+        control(L"Button", L"Feature request", BS_AUTORADIOBUTTON, FB_FEATURE, {98, 8, 200, 22});
+        CheckRadioButton(dialog, FB_BUG, FB_FEATURE, FB_BUG);
+
+        auto label = [&](const wchar_t* text, RECT bounds) {
+            MapDialogRect(dialog, &bounds);
+            HWND child = CreateWindowExW(0, L"Static", text, WS_VISIBLE | WS_CHILD,
+                bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top,
+                dialog, nullptr, GetModuleHandleW(nullptr), nullptr);
+            SendMessageW(child, WM_SETFONT, (WPARAM)useFont, FALSE);
+            return child;
+        };
+        label(L"Summary", {10, 27, 250, 38});
+        HWND title = control(L"Edit", L"", WS_BORDER | ES_AUTOHSCROLL, FB_TITLE, {10, 38, 250, 52});
+        SendMessageW(title, EM_SETCUEBANNER, TRUE, (LPARAM)L"Short title");
+        SendMessageW(title, EM_SETLIMITTEXT, 200, 0);
+
+        label(L"Details", {10, 58, 250, 69});
+        HWND desc = control(L"Edit", L"", WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL, FB_DESC, {10, 69, 250, 146});
+        SendMessageW(desc, EM_SETLIMITTEXT, 8000, 0);
+
+        label(L"Contact (optional)", {10, 152, 250, 163});
+        HWND contact = control(L"Edit", L"", WS_BORDER | ES_AUTOHSCROLL, FB_CONTACT, {10, 163, 250, 177});
+        SendMessageW(contact, EM_SETCUEBANNER, TRUE, (LPARAM)L"Email or handle if you want a reply");
+        SendMessageW(contact, EM_SETLIMITTEXT, 200, 0);
+
+        RECT sr{10, 182, 250, 196};
+        MapDialogRect(dialog, &sr);
+        HWND status = CreateWindowExW(0, L"Static", L"", WS_VISIBLE | WS_CHILD | SS_LEFTNOWORDWRAP,
+            sr.left, sr.top, sr.right - sr.left, sr.bottom - sr.top,
+            dialog, (HMENU)(INT_PTR)FB_STATUS, GetModuleHandleW(nullptr), nullptr);
+        SendMessageW(status, WM_SETFONT, (WPARAM)useFont, FALSE);
+
+        control(L"Button", L"Send", BS_DEFPUSHBUTTON, IDOK, {146, 200, 195, 216});
+        control(L"Button", L"Cancel", BS_PUSHBUTTON, IDCANCEL, {201, 200, 250, 216});
+        SetFocus(title);
+        return FALSE;
+    }
+    if (msg == WM_COMMAND && st) {
+        int cmd = LOWORD(w);
+        if (cmd == IDCANCEL) {
+            st->alive->store(false);
+            EndDialog(dialog, IDCANCEL);
+            return TRUE;
+        }
+        if (cmd == IDOK && !st->sending) {
+            wstring title = fxp::address::Trim(GetDlgItemTextStr(dialog, FB_TITLE, 200));
+            wstring desc = fxp::address::Trim(GetDlgItemTextStr(dialog, FB_DESC, 8000));
+            wstring contact = fxp::address::Trim(GetDlgItemTextStr(dialog, FB_CONTACT, 200));
+            if (title.empty()) {
+                SetDlgItemTextW(dialog, FB_STATUS, L"Please enter a summary.");
+                SetFocus(GetDlgItem(dialog, FB_TITLE));
+                return TRUE;
+            }
+            if (desc.empty()) {
+                SetDlgItemTextW(dialog, FB_STATUS, L"Please enter details.");
+                SetFocus(GetDlgItem(dialog, FB_DESC));
+                return TRUE;
+            }
+            fxp::feedback::Report report;
+            report.isFeature = IsDlgButtonChecked(dialog, FB_FEATURE) == BST_CHECKED;
+            report.title = title;
+            report.description = desc;
+            report.contact = contact;
+            report.appVersion = fxp::feedback::APP_VERSION;
+            report.osVersion = fxp::feedback::DetectWindowsVersion();
+
+            st->sending = true;
+            SetFeedbackControlsEnabled(dialog, false);
+            SetDlgItemTextW(dialog, FB_STATUS, L"Sending...");
+            auto alive = st->alive;
+            std::thread([dialog, alive, report = std::move(report)]() {
+                auto* res = new fxp::feedback::SubmitResult(fxp::feedback::Submit(report));
+                if (!alive->load() || !PostMessageW(dialog, WM_APP + 50, 0, (LPARAM)res)) {
+                    delete res;
+                }
+            }).detach();
+            return TRUE;
+        }
+    }
+    if (msg == WM_APP + 50 && st) {
+        std::unique_ptr<fxp::feedback::SubmitResult> res(reinterpret_cast<fxp::feedback::SubmitResult*>(l));
+        st->sending = false;
+        if (res && res->ok) {
+            MessageBoxW(dialog, (L"Sent. Reference: " + res->reportId).c_str(), L"Feedback", MB_OK | MB_ICONINFORMATION);
+            st->alive->store(false);
+            EndDialog(dialog, IDOK);
+        } else {
+            SetFeedbackControlsEnabled(dialog, true);
+            wstring err = (res && !res->error.empty()) ? res->error : L"Unknown error.";
+            SetDlgItemTextW(dialog, FB_STATUS, (L"Could not send: " + err).c_str());
+        }
+        return TRUE;
+    }
+    if (msg == WM_CLOSE && st) {
+        st->alive->store(false);
+        EndDialog(dialog, IDCANCEL);
+        return TRUE;
+    }
+    if (msg == WM_DESTROY && st) {
+        st->alive->store(false);
+        if (st->font) { DeleteObject(st->font); st->font = nullptr; }
+    }
+    return FALSE;
+}
+static void OpenFeedbackDialog() {
+    FeedbackDialogState state;
+    struct { DLGTEMPLATE dialog; WORD menu, windowClass, title; } spec{};
+    spec.dialog.style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER;
+    spec.dialog.cx = 260; spec.dialog.cy = 224;
+    DialogBoxIndirectParamW(GetModuleHandleW(nullptr), &spec.dialog, g_hwnd, FeedbackDialogProc, (LPARAM)&state);
+}
 static void OnClick(float x, float y, bool dbl) {
     const Hit* h = HitAt(x, y);
+    if (HandleFindItClick(h, dbl)) return;
     if (g_cp && (!h || h->kind < H_CPBG)) { CloseCp(); return; }  // click outside the picker cancels it
     if (!h) return;
     Hit hit = *h;
     bool keepMode = hit.kind == H_CRUMBBG || hit.kind == H_FOOTFILTER;
     g_sideFocus = hit.kind == H_SIDEFILTER;
-    if (hit.kind == H_SIDE || hit.kind == H_SECTION || hit.kind == H_SIDEFILTER || hit.kind == H_PREFS) {
+    if (hit.kind == H_SIDE || hit.kind == H_SECTION || hit.kind == H_SIDEFILTER || hit.kind == H_PREFS || hit.kind == H_FEEDBACK) {
         for (auto& p : P) p.mode = 0;
     } else {
         g_act = hit.a;
@@ -3884,6 +4101,7 @@ static void OnClick(float x, float y, bool dbl) {
         case H_SIDE: Go(g_act, hit.s); break;
         case H_SECTION: g_secOpen[hit.a] = !g_secOpen[hit.a]; break;
         case H_PREFS: OpenPrefs(); break;
+        case H_FEEDBACK: OpenFeedbackDialog(); break;
         case H_PREVIEW: ClosePreview(); break;
         case H_CPBG: if (hit.b == 1) CloseCp(); break;
         case H_CPSET: g_cpSet = hit.b; g_cpQuery.clear(); g_cpMode = 0; g_cpScroll = 0; break;
@@ -3956,7 +4174,7 @@ static void OnClick(float x, float y, bool dbl) {
         case H_NEWTAB: NewTab(hit.a, T(hit.a).path); break;
         case H_NAV: if (hit.b == 0) Back(hit.a); else if (hit.b == 1) Fwd(hit.a); else Go(hit.a, Parent(T(hit.a).path)); break;
         case H_CRUMB: Go(hit.a, hit.s); break;
-        case H_CRUMBBG: P[hit.a].mode = 1; P[hit.a].edit = T(hit.a).path; P[hit.a].sel = true; break;
+        case H_CRUMBBG: StartAddressEdit(hit.a); break;
         case H_FOOTFILTER: P[hit.a].mode = 2; break;
     }
 }
@@ -4052,6 +4270,7 @@ static bool OnKey(WPARAM vk) {
         } else if (g_cpMode == 2) SaveCreatedIcon(g_act);
         return true;
     }
+    if (HandleFindItKey(vk, ctrl, shift)) return true;
     if (g_cp && vk == VK_BACK) { if (!g_cpQuery.empty()) { g_cpQuery.pop_back(); g_cpScroll = 0; } return true; }
     if (g_cp && g_cpMode) {  // typing in the picker: paste goes into its box, and file shortcuts stay off
         if (ctrl && vk == 'V' && OpenClipboard(g_hwnd)) {
@@ -4079,7 +4298,7 @@ static bool OnKey(WPARAM vk) {
         if (vk == VK_TAB && pn.mode == 3) { g_searchSub = !g_searchSub; return true; }  // search scope: this folder only, or with subfolders
         if (vk == VK_RETURN) {
             int m = pn.mode; pn.mode = 0;
-            if (m == 1) Go(g_act, pn.edit);
+            if (m == 1) NavigateAddress(g_act, pn.edit, true);
             else if (m == 3 && !pn.edit.empty()) StartSearch(g_act, pn.edit);
             else if (m == 4) {  // F2 rename: skip empty names and characters Windows forbids
                 wstring old = SelPath(g_act), nn = pn.edit;
@@ -4161,6 +4380,7 @@ static bool OnKey(WPARAM vk) {
         case 'E': if (!ctrl) return false; [[fallthrough]];  // Ctrl+E and F3 search like Explorer
         case VK_F3: case 'F':
             if (vk == 'F' && !ctrl) return false;
+            if (vk == 'F' && ctrl && shift) { OpenFindItPanel(); return true; }
             pn.mode = T(g_act).collection ? 2 : 3;
             pn.edit = pn.mode == 2 ? T(g_act).filter : T(g_act).sq;
             pn.sel = true; return true;
@@ -4175,8 +4395,8 @@ static bool OnKey(WPARAM vk) {
             if (t.path != PC && t.sq.empty() && row >= 0) StartInlineRename(g_act, row);
             return true;
         }
-        case VK_F4: pn.mode = 1; pn.edit = T(g_act).path; pn.sel = true; return true;  // focus the address bar
-        case 'D': if (alt) { pn.mode = 1; pn.edit = T(g_act).path; pn.sel = true; return true; } return false;  // Alt+D
+        case VK_F4: StartAddressEdit(g_act); return true;  // focus the address bar
+        case 'D': if (alt) { StartAddressEdit(g_act); return true; } return false;  // Alt+D
         case 'C': case 'X': {
             auto ps = SelPaths(g_act);
             if (ctrl && shift && vk == 'C') {  // Ctrl+Shift+C: copy the full path(s) as text
@@ -4222,7 +4442,7 @@ static bool OnKey(WPARAM vk) {
                 return true;
             }
             return false;
-        case 'L': if (ctrl) { pn.mode = 1; pn.edit = T(g_act).path; pn.sel = true; return true; } return false;
+        case 'L': if (ctrl) { StartAddressEdit(g_act); return true; } return false;
         case VK_OEM_COMMA: if (ctrl) { OpenPrefs(); return true; } return false;
     }
     return false;
@@ -4243,6 +4463,7 @@ static void TypeToSelect(int pi, wchar_t c, uint64_t now) {
     if (hit >= 0) MoveTo(pi, hit);
 }
 static void OnChar(wchar_t c) {
+    if (HandleFindItChar(c)) return;
     if (c < 32 || c == 127) return;
     if (g_cp) { g_cpQuery += c; g_cpScroll = 0; return; }
     if (g_sideFocus) { g_sideFilter += c; return; }
@@ -4995,6 +5216,7 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         case WM_TIMER:
+            if (w == FINDIT_DEBOUNCE_TIMER) { DispatchFindItQuery(); InvalidateRect(h, nullptr, FALSE); return 0; }
             if (w == 79) { KillTimer(h, 79); if (g_splash) { DestroyWindow(g_splash); g_splash = nullptr; } return 0; }
             if (w == 77) {
                 KillTimer(h, 77);
@@ -5010,6 +5232,7 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             else if (g_cm2 && SUCCEEDED(g_cm2->HandleMenuMsg(m, w, l))) return 0;
             break;
         case WM_MOUSEWHEEL: {
+            if (HandleFindItWheel(GET_WHEEL_DELTA_WPARAM(w))) { InvalidateRect(h, nullptr, FALSE); return 0; }
             POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)}; ScreenToClient(h, &pt);
             RECT rc; GetClientRect(h, &rc);
             float x = dip(pt.x);
@@ -5073,7 +5296,9 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (cds && cds->dwData == 0x46585021 && cds->lpData && cds->cbData >= sizeof(wchar_t)) {
                 wstring p((const wchar_t*)cds->lpData, cds->cbData / sizeof(wchar_t) - 1);
                 if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
-                if (p == PC || IsDir(p) || fxp::zip::IsFolder(p)) NewTab(g_act, p);
+                auto resolved = fxp::address::Resolve(p);
+                if (resolved.kind == fxp::address::Kind::ThisPC || resolved.kind == fxp::address::Kind::Folder) NewTab(g_act, resolved.path);
+                else if (p == PC || IsDir(p) || fxp::zip::IsFolder(p)) NewTab(g_act, p);
                 SetForegroundWindow(h);
                 InvalidateRect(h, nullptr, FALSE);
             }
@@ -5081,6 +5306,7 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         case WM_APP + 4: ApplyEnum((EnumMsg*)l); InvalidateRect(h, nullptr, FALSE); return 0;
         case WM_APP + 10: ApplySearch((SearchMsg*)l); InvalidateRect(h, nullptr, FALSE); return 0;
+        case WM_FINDIT_EVENT: OnFindItEvent(w); InvalidateRect(h, nullptr, FALSE); return 0;
         case WM_APP + 23: ApplyDeleteDone((DeleteDoneMsg*)l); return 0;
         case WM_APP + 24: ReloadAllTabs(); return 0;
         case WM_CLOSE:
@@ -5089,7 +5315,7 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 return 0;
             DestroyWindow(h);
             return 0;
-        case WM_DESTROY: g_watch.Stop(); RevokeDragDrop(h); SaveLast(); PostQuitMessage(0); return 0;
+        case WM_DESTROY: g_findit.Stop(); g_watch.Stop(); RevokeDragDrop(h); SaveLast(); PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(h, m, w, l);
 }
@@ -5202,9 +5428,13 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     arg.erase(std::remove(arg.begin(), arg.end(), L'"'), arg.end());
     while (!arg.empty() && (arg.front() == L' ' || arg.front() == L'\t')) arg.erase(0, 1);
     while (!arg.empty() && (arg.back() == L' ' || arg.back() == L'\t')) arg.pop_back();
+    if (!arg.empty()) {
+        auto resolved = fxp::address::Resolve(arg);
+        if (resolved.kind == fxp::address::Kind::ThisPC || resolved.kind == fxp::address::Kind::Folder) arg = resolved.path;
+    }
     for (int i = 0; i < 2; i++) {
         vector<wstring> v = ValidDirs(IniStr(g_startMode ? (i ? L"startR" : L"startL") : (i ? L"lastR" : L"lastL")));
-        if (i == 0 && !arg.empty() && (IsDir(arg) || fxp::zip::IsFolder(arg))) v = {arg};
+        if (i == 0 && !arg.empty() && (arg == PC || IsDir(arg) || fxp::zip::IsFolder(arg))) v = {arg};
         if (v.empty()) v.push_back(i ? (IsDir(dl) ? dl : home) : home);
         for (auto& p : v) NewTab(i, p);
         int cur = g_startMode ? 0 : (int)GetPrivateProfileIntW(L"FXP", i ? L"curR" : L"curL", 0, IniPath().c_str());
@@ -5212,7 +5442,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     }
     ScanDrives(g_hwnd);
     RegisterDragDrop(g_hwnd, &g_dropTgt);
-    g_watch.Start(g_hwnd, WM_APP + 30);  // the open folders report their own changes (folderwatch.h)
+    g_watch.Start(g_hwnd, WM_APP + 30);
+    EnsureFindItStarted();  // the open folders report their own changes (folderwatch.h)
     ShowWindow(g_hwnd, SW_SHOW);
     UpdateWindow(g_hwnd);
     if (g_splash) { DWORD el = GetTickCount() - g_splashT0; SetTimer(g_hwnd, 79, el >= 1500 ? 10 : 1500 - el, nullptr); }  // keep the splash up for at least 1.5 s

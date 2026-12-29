@@ -41,6 +41,14 @@ if "%CARGO_HOME_DIR%"=="" set "CARGO_HOME_DIR=%USERPROFILE%\.cargo"
 set "FXP_SRC_DIR=%~dp0"
 if "%FXP_SRC_DIR:~-1%"=="\" set "FXP_SRC_DIR=%FXP_SRC_DIR:~0,-1%"
 set "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-C target-feature=+crt-static --remap-path-prefix=%CARGO_HOME_DIR%=/cargo --remap-path-prefix=%USERPROFILE%=/user --remap-path-prefix=%FXP_SRC_DIR%=/src"
+if exist "%~dp0findit\Cargo.toml" (
+  pushd "%~dp0findit"
+  cargo build --release
+  set "FINDIT_RC=!ERRORLEVEL!"
+  popd
+  if not "!FINDIT_RC!"=="0" exit /b !FINDIT_RC!
+  copy /y findit\target\release\findit.exe bin\findit.exe >nul || (echo FindIt copy failed, is findit.exe running? & exit /b 1)
+)
 pushd "%~dp0hdxp"
 cargo build --release
 set "HDXP_RC=%ERRORLEVEL%"
